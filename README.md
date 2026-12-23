@@ -1,6 +1,6 @@
 # Ứng dụng truyền file BT03 · Nhóm 02
 
-Ứng dụng Java Swing chọn file, kết nối tới máy nhận và hiển thị tiến trình, tốc độ, trạng thái cùng kết quả kiểm tra SHA-256. Phần giao diện do Đạt phụ trách; các lựa chọn truyền tải dùng TCP, UDP Stop-and-Wait hoặc UDP cửa sổ trượt Go-Back-N.
+Ứng dụng Java Swing chọn file, kết nối tới máy nhận và hiển thị tiến trình, tốc độ, trạng thái cùng kết quả kiểm tra SHA-256. Phần giao diện do Đạt phụ trách; phần UDP cửa sổ trượt (Go-Back-N & Selective Repeat) do Minh phụ trách; các lựa chọn truyền tải dùng TCP, UDP Stop-and-Wait, UDP Go-Back-N hoặc UDP Selective Repeat.
 
 ## Chọn phiên bản để chạy
 
@@ -53,7 +53,14 @@ Trên Windows, nếu tường lửa máy nhận chặn kết nối, cho phép Ja
 
 - Mã nhóm: `G021`
 - TCP: cổng mặc định `6020`; phần nhận và gửi TCP hiện có dùng header gồm mã nhóm, loại thông điệp, độ dài tên file, tên file UTF-8, kích thước, SHA-256 và tiếp đó là các byte file. Server chỉ báo thành công sau khi checksum nhận được khớp.
-- UDP: cổng mặc định `6021`; cả hai chế độ UDP dùng cùng chuỗi gói `META → META_ACK → DATA/ACK → FIN → RESULT`. ACK chứa số thứ tự tiếp theo mà máy nhận đang chờ. Xem [định dạng gói UDP](docs/udp-wire.md) để tích hợp.
+- **CLI kiểm thử cửa sổ trượt (Minh):** chạy `bt03tcpnhom02.SlidingWindowCli` để gửi Go-Back-N / Selective Repeat với kích thước cửa sổ tùy chọn và xuất số liệu gói gửi, gửi lại, timeout, ACK trùng ra CSV:
+
+```powershell
+.\run.ps1 -CompileOnly
+java -cp .build/classes bt03tcpnhom02.SlidingWindowCli bench 262144 15 4,8,16,32 3 results_sliding_window.csv
+```
+
+- UDP: cổng mặc định `6021`; các chế độ UDP dùng chung chuỗi gói `META/META_SR → META_ACK → DATA/(ACK|SACK) → FIN → RESULT`. Stop-and-Wait/Go-Back-N dùng ACK tích lũy; Selective Repeat dùng `SACK` từng gói và đệm gói ngoài thứ tự tại receiver. Xem [định dạng gói UDP](docs/udp-wire.md) để tích hợp.
 
 ## Phạm vi kiểm thử
 

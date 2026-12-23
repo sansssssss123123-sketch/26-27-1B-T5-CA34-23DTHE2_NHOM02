@@ -30,7 +30,7 @@ import javax.swing.SwingWorker;
 import javax.swing.Timer;
 import javax.swing.JOptionPane;
 
-/** Swing front end for the team's TCP, UDP Stop-and-Wait and UDP Go-Back-N transfer modes. */
+/** Swing front end for the team's TCP, UDP Stop-and-Wait, Go-Back-N and Selective Repeat transfer modes. */
 public final class MainFrame extends JFrame {
     private static final Color INK = new Color(28, 38, 58);
     private static final Color MUTED = new Color(101, 115, 138);
@@ -46,7 +46,7 @@ public final class MainFrame extends JFrame {
     private final JTextField fileField = new JTextField();
     private final JTextField receiveDirField = new JTextField("received", 18);
     private final JComboBox<String> protocolBox = new JComboBox<>(new String[]{
-        "TCP - xác nhận SHA-256", "UDP - Stop-and-Wait", "UDP - Go-Back-N"});
+        "TCP - xác nhận SHA-256", "UDP - Stop-and-Wait", "UDP - Go-Back-N", "UDP - Selective Repeat"});
     private final JTextField receiveTcpPort = new JTextField("6020", 7);
     private final JTextField receiveUdpPort = new JTextField("6021", 7);
     private final JLabel receiverStatus = new JLabel();
@@ -104,7 +104,7 @@ public final class MainFrame extends JFrame {
         JLabel title = new JLabel("Truyền file qua mạng");
         title.setFont(new Font("SansSerif", Font.BOLD, 25));
         title.setForeground(INK);
-        JLabel subtitle = new JLabel("TCP · UDP Stop-and-Wait · UDP Go-Back-N");
+        JLabel subtitle = new JLabel("TCP · UDP Stop-and-Wait · UDP Go-Back-N · UDP Selective Repeat");
         subtitle.setFont(new Font("SansSerif", Font.PLAIN, 13));
         subtitle.setForeground(MUTED);
         JPanel titles = new JPanel(new BorderLayout(0, 4));
@@ -285,9 +285,10 @@ public final class MainFrame extends JFrame {
 
     private void updateProtocolControls() {
         int protocol = protocolBox.getSelectedIndex();
+        boolean isSlidingWindow = protocol == 2 || protocol == 3;
         tcpPortField.setEnabled(protocol == 0);
         udpPortField.setEnabled(protocol != 0);
-        windowSpinner.setEnabled(protocol == 2);
+        windowSpinner.setEnabled(isSlidingWindow);
         windowSpinner.setModel(protocol == 1 ? stopWindow : gbnWindow);
     }
 
@@ -366,16 +367,21 @@ public final class MainFrame extends JFrame {
         }
         final int port;
         final Path file;
+        final boolean isSlidingWindow = protocol == 2 || protocol == 3;
         try {
             port = readPort(protocol == 0 ? tcpPortField : udpPortField);
             file = Paths.get(fileText);
-            if (protocol == 2) windowSpinner.commitEdit();
+            if (isSlidingWindow) windowSpinner.commitEdit();
         } catch (java.text.ParseException ex) { appendLog("Kích thước cửa sổ phải từ 2 đến 64."); return; }
         catch (IllegalArgumentException ex) { appendLog(ex.getMessage()); return; }
         if (!java.nio.file.Files.isRegularFile(file) || !java.nio.file.Files.isReadable(file)) {
             appendLog("Không đọc được file đã chọn."); return;
         }
-        int window = protocol == 1 ? 1 : (protocol == 2 ? ((Number) windowSpinner.getValue()).intValue() : 0);
+        int window = protocol == 1 ? 1 : (isSlidingWindow ? ((Number) windowSpinner.getValue()).intValue() : 0);
+        final UdpTransferService.UdpMode udpMode = protocol == 1
+                ? UdpTransferService.UdpMode.STOP_AND_WAIT
+                : (protocol == 2 ? UdpTransferService.UdpMode.GO_BACK_N
+                : (protocol == 3 ? UdpTransferService.UdpMode.SELECTIVE_REPEAT : null));
         final long fileSize;
         try { fileSize = java.nio.file.Files.size(file); }
         catch (java.io.IOException ex) { appendLog("Không đọc được kích thước file: " + ex.getMessage()); return; }
@@ -386,22 +392,28 @@ public final class MainFrame extends JFrame {
         statusLabel.setText(workerStatus);
         metricsLabel.setText(formatBytes(totalBytes.get()) + "  ·  đang kết nối…");
         setSending(true);
-        appendLog("Bắt đầu gửi " + file.getFileName() + " qua " + protocolBox.getSelectedItem() + " tới " + host + ":" + port);
-        SwingWorker<TcpClientService.TransferResult, Void> worker = new SwingWorker<TcpClientService.TransferResult, Void>() {
-            @Override protected TcpClientService.TransferResult doInBackground() throws Exception {
+        appendLog("Bắt đầu gửi " + file.getFileName() + " qua " + protocolBox.getSelectedItem()
+                + (isSlidingWindow ? " (window=" + window + ")" : "") + " tới " + host + ":" + port);
+        SwingWorker<TransferOutcome, Void> worker = new SwingWorker<TransferOutcome, Void>() {
+            @Override protected TransferOutcome doInBackground() throws Exception {
                 TcpClientService.ProgressListener listener = new TcpClientService.ProgressListener() {
                     @Override public void onStatus(String status) { workerStatus = status; }
                     @Override public void onProgress(long bytes, long total) {
                         sentBytes.set(bytes); totalBytes.set(total);
                     }
                 };
-                if (protocol == 0) return tcpClient.sendFile(host, port, file, listener);
-                return UdpTransferService.sendFile(host, port, file, window, listener);
+                if (protocol == 0) {
+                    return new TransferOutcome(tcpClient.sendFile(host, port, file, listener), null);
+                }
+                UdpTransferService.UdpTransferStats stats = UdpTransferService.sendFileWithStats(
+                        host, port, file, udpMode, window, listener);
+                return new TransferOutcome(stats.getResult(), stats);
             }
             @Override protected void done() {
                 refreshTransferMetrics();
                 try {
-                    TcpClientService.TransferResult result = get();
+                    TransferOutcome outcome = get();
+                    TcpClientService.TransferResult result = outcome.result;
                     if (result.isSuccess()) {
                         progressBar.setValue(1000);
                         progressBar.setString("100%");
@@ -412,6 +424,12 @@ public final class MainFrame extends JFrame {
                             formatBytes(result.getFileSize()), result.getThroughputMBps(), result.getElapsedSeconds()));
                     appendLog(workerStatus + ": " + result.getMessage());
                     appendLog(metricsLabel.getText());
+                    if (outcome.udpStats != null) {
+                        UdpTransferService.UdpTransferStats s = outcome.udpStats;
+                        appendLog(String.format("Thống kê UDP (%s, window=%d): chunks=%d, đã gửi=%d, gửi lại=%d, timeout=%d, ACK trùng=%d",
+                                s.getMode().getDisplayName(), s.getWindowSize(), s.getTotalChunks(),
+                                s.getPacketsSent(), s.getRetransmissions(), s.getTimeouts(), s.getDuplicateAcks()));
+                    }
                     appendLog("SHA-256 gửi: " + result.getClientSha256());
                     appendLog("SHA-256 nhận: " + result.getServerSha256()
                             + (result.isHashesMatch() ? "  ✓ khớp" : "  ✗ không khớp"));
@@ -487,5 +505,16 @@ public final class MainFrame extends JFrame {
         Throwable cause = error;
         while (cause.getCause() != null) cause = cause.getCause();
         return cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage();
+    }
+
+    private static final class TransferOutcome {
+        private final TcpClientService.TransferResult result;
+        private final UdpTransferService.UdpTransferStats udpStats;
+
+        private TransferOutcome(TcpClientService.TransferResult result,
+                                UdpTransferService.UdpTransferStats udpStats) {
+            this.result = result;
+            this.udpStats = udpStats;
+        }
     }
 }
