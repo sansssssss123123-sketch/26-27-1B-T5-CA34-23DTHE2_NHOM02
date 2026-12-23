@@ -1,46 +1,60 @@
-# UDP Stop-and-Wait (Quan – G021)
+# Ứng dụng truyền file BT03 · Nhóm 02
 
-Module truyền file qua UDP có cơ chế tin cậy: chia file thành gói có số thứ tự, gửi từng gói và chờ ACK, tự gửi lại khi hết thời gian chờ, và loại bỏ gói trùng ở bên nhận.
+Ứng dụng Java Swing chọn file, kết nối tới máy nhận và hiển thị tiến trình, tốc độ, trạng thái cùng kết quả kiểm tra SHA-256. Phần giao diện do Đạt phụ trách; các lựa chọn truyền tải dùng TCP, UDP Stop-and-Wait hoặc UDP cửa sổ trượt Go-Back-N.
 
-## Yêu cầu
-- Java SE 11 trở lên
+## Chọn phiên bản để chạy
 
-## Biên dịch
+- **Giao diện Swing:** chạy cùng phiên bản ở cả máy gửi và máy nhận theo hướng dẫn bên dưới.
+- **Dòng lệnh của Quân:** [hướng dẫn Stop-and-Wait](docs/udp-stop-and-wait.md) cho [UdpStopAndWait.java](UdpStopAndWait.java). Khi demo giữa hai mạng, nhập tên máy chủ thay cho địa chỉ IP trong ví dụ.
+
+Hai bản UDP dùng cùng cổng 6021 nhưng khác định dạng gói và quy ước ACK. Dùng Swing với Swing hoặc dòng lệnh với dòng lệnh. Chỉ bật một bộ nhận trên mỗi cổng UDP của máy.
+
+## Chạy trên Windows
+
+Cần JDK 11 trở lên, với `java` và `javac` có trong `PATH`. Mở PowerShell ở thư mục dự án rồi chạy:
+
+```powershell
+.\run.ps1
 ```
-javac UdpStopAndWait.java
+
+Chỉ biên dịch, không mở cửa sổ ứng dụng:
+
+```powershell
+.\run.ps1 -CompileOnly
 ```
 
-## Chạy
-Bên nhận (chạy trước):
+Script dùng `javac --release 11`; không cần Maven cài sẵn. Maven vẫn có thể dùng với `mvn clean package`.
+
+Chạy thử toàn bộ ba cách truyền không mở giao diện (kiểm tra loopback trên `127.0.0.1`):
+
+```powershell
+.\run.ps1 -SmokeTest
+.\run.ps1 -SmokeTest -Repeat 3
 ```
-java UdpStopAndWait recv <thư_mục_lưu> <port> <tỉ_lệ_mất>
-```
-Ví dụ: `java UdpStopAndWait recv received 6021 0.0`
 
-Bên gửi:
-```
-java UdpStopAndWait send <file> <host> <port>
-```
-Ví dụ: `java UdpStopAndWait send test50.bin 127.0.0.1 6021`
+`-Repeat` lặp bài thử 50 MiB ở 0% mất gói (từ 1 đến 10 lần). Mỗi lần chạy script còn thử thêm file TCP rỗng và file UDP 128 KiB có mô phỏng mất 15% gói DATA, rồi so sánh kích thước và SHA-256 file đã nhận. Bài thử nhỏ ở 15% chỉ kiểm tra cơ chế gửi lại, chưa thay thế bài đo file 50 MB ở 15% cho báo cáo.
 
-Trên hai máy khác mạng, `<host>` là IP VPN/public của máy nhận hoặc tên miền của máy đó.
+## Chạy thử giữa hai máy
 
-## Cấu hình
-- Cổng UDP mặc định: **6021** (nhóm 02: TCP 6020 + 1).
-- Mã định danh gói: **G021** (hằng `GROUP_ID`). Mọi gói bắt đầu bằng 4 byte này; gói sai sẽ bị loại và ghi log.
-- Kích thước dữ liệu mỗi gói: 1000 byte (`CHUNK`).
-- Thời gian chờ ACK: 500 ms (`TIMEOUT_MS`); số lần gửi lại tối đa: 50 (`MAX_RETRIES`).
-- Tỉ lệ mất gói giả lập: tham số thứ 3 của `recv`. Chỉ dùng để kiểm thử cơ chế gửi lại; **không** dùng để so sánh với TCP. Khi đo so sánh, tạo mất gói bằng clumsy (Windows) hoặc `tc netem` (Linux).
+1. Cả hai máy dùng cùng bản build và cùng giao thức truyền. Trên máy nhận, mở ứng dụng, chọn thư mục đích và bật receiver/server. Cổng mặc định của TCP là `6020`; UDP là `6021`.
+2. Trên máy gửi, nhập tên máy chủ (tên miền DDNS, tên máy trong VPN hoặc bí danh trong tệp `hosts`). Chỉ dùng `localhost` khi thử trên cùng máy. Chọn file và giao thức rồi bắt đầu gửi. Stop-and-Wait dùng cửa sổ `1`; chọn cửa sổ lớn hơn `1` cho Go-Back-N (ví dụ `16` hoặc `32`).
+3. Đối chiếu trạng thái bên gửi và log bên nhận; kiểm tra file đã lưu có cùng kích thước và SHA-256 với file ban đầu. Không ghi nhận một lượt thử thành công chỉ dựa vào thanh tiến trình đã chạm 100%.
+4. Để kiểm tra thuật toán gửi lại, bật mô phỏng mất gói DATA của UDP trên máy nhận. Tắt tính năng này khi đo so sánh cả ba giao thức.
 
-## Định dạng gói tin
-| Trường | Kích thước | Ý nghĩa |
-|---|---|---|
-| Mã định danh | 4 byte | `G021` |
-| Loại | 1 byte | 0 = META, 1 = DATA, 2 = LAST (gói cuối), 3 = ACK |
-| Số thứ tự (seq) | 4 byte | Gói 0 là META; gói 1..n là dữ liệu; ACK mang seq của gói đã nhận |
-| Độ dài payload | 2 byte | Số byte dữ liệu theo sau |
-| Payload | n byte | Dữ liệu; gói META chứa độ dài tên, kích thước, SHA-256 và tên file |
+## Đo số liệu cho báo cáo
 
-## Kết quả
-- Bên nhận ghi file vào `<thư_mục_lưu>`, kiểm tra kích thước và SHA-256, rồi in THÀNH CÔNG hoặc THẤT BẠI.
-- Bên gửi ghi thời gian, thông lượng (MB/s) và số lần gửi lại vào `results_udp_saw.csv`.
+- Dùng cùng hai máy ở hai mạng vật lý khác nhau và cùng một file tối thiểu 50 MB. Đặt mức mất gói ở tầng mạng bằng Clumsy hoặc `tc netem`, lần lượt `0%` và `15%`. Tránh áp dụng mất gói hai lần.
+- Đo TCP, UDP Stop-and-Wait và UDP Go-Back-N ở mỗi mức, tối thiểu ba lần mỗi tổ hợp (18 lượt). Giữ kích thước cửa sổ Go-Back-N cố định trong loạt đo.
+- Lưu log, ghi mỗi lượt vào CSV gồm giao thức, kích thước file, cửa sổ, mức mất gói, thời gian, tốc độ, số lần gửi lại, SHA-256 và trạng thái. Dùng Wireshark để đếm TCP Retransmission và chụp gói UDP có tiền tố `G021`. Dùng số liệu thực tế để lập biểu đồ.
+
+Trên Windows, nếu tường lửa máy nhận chặn kết nối, cho phép Java trên mạng tin cậy hoặc thêm quy tắc inbound riêng cho TCP/6020 và UDP/6021. Cổng UDP không thể được mở bằng quy tắc TCP. Tường lửa/router của mạng đích cũng phải cho phép lưu lượng tới máy nhận. Giữa hai mạng, dùng VPN hoặc cấu hình định tuyến/port-forwarding có kiểm soát; địa chỉ `127.0.0.1` chỉ trỏ về chính máy đang chạy ứng dụng. Không công khai cổng nhận ra Internet nếu chưa cần.
+
+## Hợp đồng giao thức
+
+- Mã nhóm: `G021`
+- TCP: cổng mặc định `6020`; phần nhận và gửi TCP hiện có dùng header gồm mã nhóm, loại thông điệp, độ dài tên file, tên file UTF-8, kích thước, SHA-256 và tiếp đó là các byte file. Server chỉ báo thành công sau khi checksum nhận được khớp.
+- UDP: cổng mặc định `6021`; cả hai chế độ UDP dùng cùng chuỗi gói `META → META_ACK → DATA/ACK → FIN → RESULT`. ACK chứa số thứ tự tiếp theo mà máy nhận đang chờ. Xem [định dạng gói UDP](docs/udp-wire.md) để tích hợp.
+
+## Phạm vi kiểm thử
+
+Chạy các bài kiểm tra bằng lệnh thật và ghi lại kết quả trước khi đưa vào báo cáo. Kiểm thử loopback trên một máy không chứng minh khả năng kết nối qua hai mạng. Tại thời điểm chuẩn bị hướng dẫn này chưa có log hay bằng chứng chạy giữa hai mạng; nhóm cần thực hiện lượt đó trên hai endpoint có thể truy cập nhau.
