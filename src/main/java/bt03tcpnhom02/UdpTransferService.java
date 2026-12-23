@@ -24,13 +24,65 @@ import java.util.TreeMap;
 import java.util.function.Consumer;
 
 /**
- * UDP file transfer reference implementation using cumulative-ACK Go-Back-N.
- * A window size of one is Stop-and-Wait. One receiver instance accepts one
- * active upload at a time.
+ * UDP file transfer implementation supporting:
+ * - Stop-and-Wait (window = 1, cumulative ACK)
+ * - Go-Back-N (window = 2..64, cumulative ACK)
+ * - Selective Repeat (window = 2..64, selective per-packet SACK + out-of-order buffer)
+ *
+ * One receiver instance accepts one active upload at a time and validates the 4-byte G021 magic.
  */
 public final class UdpTransferService implements AutoCloseable {
     public static final int UDP_PORT = 6021;
     public static final int MAX_WINDOW = 64;
+
+    public enum UdpMode {
+        STOP_AND_WAIT("UDP Stop-and-Wait"),
+        GO_BACK_N("UDP Go-Back-N"),
+        SELECTIVE_REPEAT("UDP Selective Repeat");
+
+        private final String displayName;
+
+        UdpMode(String displayName) {
+            this.displayName = displayName;
+        }
+
+        public String getDisplayName() {
+            return displayName;
+        }
+    }
+
+    public static final class UdpTransferStats {
+        private final UdpMode mode;
+        private final int windowSize;
+        private final int totalChunks;
+        private final long packetsSent;
+        private final long retransmissions;
+        private final long timeouts;
+        private final long duplicateAcks;
+        private final TcpClientService.TransferResult result;
+
+        public UdpTransferStats(UdpMode mode, int windowSize, int totalChunks,
+                                long packetsSent, long retransmissions, long timeouts,
+                                long duplicateAcks, TcpClientService.TransferResult result) {
+            this.mode = mode;
+            this.windowSize = windowSize;
+            this.totalChunks = totalChunks;
+            this.packetsSent = packetsSent;
+            this.retransmissions = retransmissions;
+            this.timeouts = timeouts;
+            this.duplicateAcks = duplicateAcks;
+            this.result = result;
+        }
+
+        public UdpMode getMode() { return mode; }
+        public int getWindowSize() { return windowSize; }
+        public int getTotalChunks() { return totalChunks; }
+        public long getPacketsSent() { return packetsSent; }
+        public long getRetransmissions() { return retransmissions; }
+        public long getTimeouts() { return timeouts; }
+        public long getDuplicateAcks() { return duplicateAcks; }
+        public TcpClientService.TransferResult getResult() { return result; }
+    }
 
     private static final int VERSION = 1;
     private static final int TYPE_META = 1;
@@ -39,12 +91,17 @@ public final class UdpTransferService implements AutoCloseable {
     private static final int TYPE_ACK = 4;
     private static final int TYPE_FIN = 5;
     private static final int TYPE_RESULT = 6;
+    private static final int TYPE_META_SR = 7;
+    private static final int TYPE_SACK = 8;
     private static final int CHUNK_BYTES = 1000;
     private static final int HEADER_BYTES = 14;
     private static final int MAX_PACKET_BYTES = 1200;
     private static final int MAX_RESULT_MESSAGE_BYTES = 512;
     // Short timeout keeps Stop-and-Wait usable on a 50 MiB loss-injection run.
     private static final int CONTROL_TIMEOUT_MS = 350;
+    private static final int DATA_TIMEOUT_LOOPBACK_MS = 5;
+    private static final int SR_TIMEOUT_LOOPBACK_MS = 10;
+    private static final int DATA_TIMEOUT_REMOTE_MS = 250;
     private static final long RECEIVE_IDLE_TIMEOUT_NANOS = 120_000_000_000L;
     private static final int MAX_CONTROL_ATTEMPTS = 15;
     private static final int MAX_DATA_RETRIES = 24;
@@ -143,13 +200,41 @@ public final class UdpTransferService implements AutoCloseable {
     public static TcpClientService.TransferResult sendFile(
             String host, int port, Path file, int windowSize,
             TcpClientService.ProgressListener listener) throws IOException {
+        UdpMode mode = windowSize == 1 ? UdpMode.STOP_AND_WAIT : UdpMode.GO_BACK_N;
+        return sendFileWithStats(host, port, file, mode, windowSize, listener).getResult();
+    }
+
+    /**
+     * Sends a file using the selected UDP reliability mode and returns the
+     * transfer result. Stop-and-Wait forces a window size of 1.
+     */
+    public static TcpClientService.TransferResult sendFile(
+            String host, int port, Path file, UdpMode mode, int windowSize,
+            TcpClientService.ProgressListener listener) throws IOException {
+        return sendFileWithStats(host, port, file, mode, windowSize, listener).getResult();
+    }
+
+    /**
+     * Sends a file using Stop-and-Wait, Go-Back-N, or Selective Repeat and
+     * returns detailed packet/retransmission statistics for benchmarking.
+     */
+    public static UdpTransferStats sendFileWithStats(
+            String host, int port, Path file, UdpMode mode, int windowSize,
+            TcpClientService.ProgressListener listener) throws IOException {
         if (host == null || host.trim().isEmpty()) {
             throw new IOException("Vui long nhap IP hoac ten mien cua Server.");
         }
         if (port < 1 || port > 65535) {
             throw new IOException("UDP port phai tu 1 den 65535.");
         }
-        if (windowSize < 1 || windowSize > MAX_WINDOW) {
+        if (mode == null) {
+            throw new IOException("Che do UDP khong hop le.");
+        }
+        int effectiveWindow = mode == UdpMode.STOP_AND_WAIT ? 1 : windowSize;
+        if (mode == UdpMode.STOP_AND_WAIT && windowSize != 1) {
+            throw new IOException("Stop-and-Wait yeu cau kich thuoc cua so bang 1.");
+        }
+        if (effectiveWindow < 1 || effectiveWindow > MAX_WINDOW) {
             throw new IOException("Kich thuoc cua so phai tu 1 den " + MAX_WINDOW + ".");
         }
         if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file)) {
@@ -180,22 +265,35 @@ public final class UdpTransferService implements AutoCloseable {
             }
             sender.connect(remote);
             sender.setSoTimeout(CONTROL_TIMEOUT_MS);
-            byte[] meta = encodeMeta(sessionId, filenameBytes, fileSize, localDigest,
-                    totalChunks, windowSize);
+            int metaType = mode == UdpMode.SELECTIVE_REPEAT ? TYPE_META_SR : TYPE_META;
+            byte[] meta = encodeMeta(metaType, sessionId, filenameBytes, fileSize, localDigest,
+                    totalChunks, effectiveWindow);
             notifyStatus(listener, "Dang ket noi UDP den " + host + ":" + port + "...");
             MetaReply metaReply = sendMetaAndWait(sender, remote, sessionId, meta, listener);
             if (!metaReply.success) {
                 byte[] noDigest = new byte[TcpProtocol.SHA256_LENGTH];
-                return result(false, metaReply.message, filename, fileSize, startNanos,
-                        localDigest, noDigest, false);
+                TcpClientService.TransferResult failed = result(false, metaReply.message, filename,
+                        fileSize, startNanos, localDigest, noDigest, false);
+                return new UdpTransferStats(mode, effectiveWindow, totalChunks, 0, 0, 0, 0, failed);
             }
 
-            notifyStatus(listener, windowSize == 1
-                    ? "Dang truyen file bang UDP Stop-and-Wait..."
-                    : "Dang truyen file bang UDP Go-Back-N (window=" + windowSize + ")...");
-            sender.setSoTimeout(remote.getAddress().isLoopbackAddress() ? 5 : 250);
-            sendData(sender, remote, sessionId, normalizedFile, fileSize, totalChunks,
-                    windowSize, listener);
+            DataCounters counters = new DataCounters();
+            if (mode == UdpMode.SELECTIVE_REPEAT) {
+                notifyStatus(listener, "Dang truyen file bang UDP Selective Repeat (window="
+                        + effectiveWindow + ")...");
+                int srTimeoutMs = remote.getAddress().isLoopbackAddress()
+                        ? SR_TIMEOUT_LOOPBACK_MS : DATA_TIMEOUT_REMOTE_MS;
+                sendDataSelectiveRepeat(sender, remote, sessionId, normalizedFile, fileSize,
+                        totalChunks, effectiveWindow, srTimeoutMs, counters, listener);
+            } else {
+                notifyStatus(listener, mode == UdpMode.STOP_AND_WAIT
+                        ? "Dang truyen file bang UDP Stop-and-Wait..."
+                        : "Dang truyen file bang UDP Go-Back-N (window=" + effectiveWindow + ")...");
+                sender.setSoTimeout(remote.getAddress().isLoopbackAddress()
+                        ? DATA_TIMEOUT_LOOPBACK_MS : DATA_TIMEOUT_REMOTE_MS);
+                sendData(sender, remote, sessionId, normalizedFile, fileSize, totalChunks,
+                        effectiveWindow, counters, listener);
+            }
 
             notifyStatus(listener, "Da duoc ACK du lieu. Dang doi Server kiem tra SHA-256...");
             sender.setSoTimeout(CONTROL_TIMEOUT_MS);
@@ -209,8 +307,11 @@ public final class UdpTransferService implements AutoCloseable {
             }
             notifyStatus(listener, success ? "Truyen file UDP thanh cong." :
                     "Server bao truyen file UDP that bai.");
-            return result(success, message, filename, fileSize, startNanos,
-                    localDigest, reply.digest, hashesMatch);
+            TcpClientService.TransferResult transferResult = result(success, message, filename,
+                    fileSize, startNanos, localDigest, reply.digest, hashesMatch);
+            return new UdpTransferStats(mode, effectiveWindow, totalChunks,
+                    counters.packetsSent, counters.retransmissions, counters.timeouts,
+                    counters.duplicateAcks, transferResult);
         }
     }
 
@@ -246,7 +347,9 @@ public final class UdpTransferService implements AutoCloseable {
                 InetSocketAddress peer = new InetSocketAddress(packet.getAddress(), packet.getPort());
                 try {
                     Packet decoded = decodePacket(packet.getData(), packet.getOffset(), packet.getLength());
-                    if (decoded.type == TYPE_META) {
+                    if (decoded.type == TYPE_META || decoded.type == TYPE_META_SR) {
+                        UdpMode requestedMode = decoded.type == TYPE_META_SR
+                                ? UdpMode.SELECTIVE_REPEAT : UdpMode.GO_BACK_N;
                         if (cached != null && cached.sessionId == decoded.sessionId
                                 && cached.peer.equals(peer)) {
                             continue; // Late duplicate after this transfer completed.
@@ -261,11 +364,15 @@ public final class UdpTransferService implements AutoCloseable {
                         } else {
                             try {
                                 MetaRequest request = decodeMeta(decoded.body);
-                                active = openState(peer, decoded.sessionId, request, outputDirectory);
+                                UdpMode effectiveMode = requestedMode == UdpMode.SELECTIVE_REPEAT
+                                        ? UdpMode.SELECTIVE_REPEAT
+                                        : (request.windowSize == 1 ? UdpMode.STOP_AND_WAIT : UdpMode.GO_BACK_N);
+                                active = openState(peer, decoded.sessionId, request, effectiveMode, outputDirectory);
                                 sendPacket(receiver, peer, encodeMetaReply(decoded.sessionId,
                                         true, "Server san sang nhan file."));
                                 log("Bat dau nhan " + request.filename + " ("
-                                        + request.fileSize + " byte, window=" + request.windowSize + ").");
+                                        + request.fileSize + " byte, " + effectiveMode.getDisplayName()
+                                        + ", window=" + request.windowSize + ").");
                             } catch (IOException | IllegalArgumentException ex) {
                                 sendPacket(receiver, peer, encodeMetaReply(decoded.sessionId,
                                         false, ex.getMessage() == null ? "Thong tin file khong hop le." : ex.getMessage()));
@@ -276,23 +383,38 @@ public final class UdpTransferService implements AutoCloseable {
                                 || !active.peer.equals(peer)) {
                             continue;
                         }
+                        active.receivedDataPackets++;
                         if (lossPercent > 0 && lossRandom.nextInt(100) < lossPercent) {
+                            active.droppedDataPackets++;
                             continue;
                         }
                         active.lastActivityNanos = System.nanoTime();
-                        int next = acceptData(active, decoded.body);
-                        sendPacket(receiver, peer, encodeAck(decoded.sessionId, next));
+                        if (active.mode == UdpMode.SELECTIVE_REPEAT) {
+                            int ackSeq = acceptDataSelectiveRepeat(active, decoded.body);
+                            if (ackSeq >= 0) {
+                                sendPacket(receiver, peer, encodeSack(decoded.sessionId, ackSeq));
+                            }
+                        } else {
+                            int next = acceptData(active, decoded.body);
+                            sendPacket(receiver, peer, encodeAck(decoded.sessionId, next));
+                        }
                     } else if (decoded.type == TYPE_FIN) {
                         if (active != null && active.sessionId == decoded.sessionId
                                 && active.peer.equals(peer)) {
                             if (active.nextExpected == active.totalChunks) {
+                                ReceiveState finished = active;
                                 ReceiveCompletion completion = finishState(active);
                                 active = null;
                                 cached = new CachedResult(peer, decoded.sessionId, completion.wireBytes);
                                 sendPacket(receiver, peer, completion.wireBytes);
-                                log(completion.success
+                                String statsSummary = String.format(
+                                        " [nhan=%d, bo_gia_lap=%d, trung=%d, ngoai_thu_tu=%d, buffer_max=%d]",
+                                        finished.receivedDataPackets, finished.droppedDataPackets,
+                                        finished.duplicateDataPackets, finished.outOfOrderDataPackets,
+                                        finished.bufferedPeak);
+                                log((completion.success
                                         ? "Da nhan va kiem tra SHA-256 thanh cong: " + completion.path
-                                        : "SHA-256 khong trung khop; da xoa file tam.");
+                                        : "SHA-256 khong trung khop; da xoa file tam.") + statsSummary);
                             }
                         } else if (cached != null && cached.sessionId == decoded.sessionId
                                 && cached.peer.equals(peer)) {
@@ -316,7 +438,8 @@ public final class UdpTransferService implements AutoCloseable {
     }
 
     private static ReceiveState openState(InetSocketAddress peer, long sessionId,
-                                          MetaRequest request, Path outputDirectory) throws IOException {
+                                          MetaRequest request, UdpMode mode,
+                                          Path outputDirectory) throws IOException {
         validateFilename(request.filename);
         if (request.fileSize < 0 || request.fileSize > TcpProtocol.MAX_FILE_SIZE) {
             throw new IOException("Kich thuoc file vuot gioi han 10 GiB.");
@@ -333,7 +456,7 @@ public final class UdpTransferService implements AutoCloseable {
 
         Path tempFile = Files.createTempFile(outputDirectory, ".g021-", ".part");
         try {
-            return new ReceiveState(peer, sessionId, request, tempFile,
+            return new ReceiveState(peer, sessionId, request, mode, tempFile,
                     Files.newOutputStream(tempFile), TcpProtocol.newSha256());
         } catch (IOException | RuntimeException ex) {
             Files.deleteIfExists(tempFile);
@@ -363,9 +486,72 @@ public final class UdpTransferService implements AutoCloseable {
             state.digest.update(data);
             state.receivedBytes += length;
             state.nextExpected++;
+        } else if (sequence < state.nextExpected) {
+            state.duplicateDataPackets++;
+        } else {
+            state.outOfOrderDataPackets++;
         }
         // For an old duplicate or out-of-order packet this is a cumulative ACK.
         return state.nextExpected;
+    }
+
+    /**
+     * Selective Repeat receive handler: buffers in-window out-of-order packets
+     * up to windowSize, flushes contiguous chunks in order, and returns the
+     * sequence number to acknowledge with SACK (or -1 if outside the window).
+     */
+    private static int acceptDataSelectiveRepeat(ReceiveState state, byte[] body) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(body));
+        if (body.length < 6) {
+            throw new IOException("Goi DATA qua ngan.");
+        }
+        int sequence = in.readInt();
+        int length = in.readUnsignedShort();
+        if (length < 1 || length > CHUNK_BYTES || body.length != 6 + length) {
+            throw new IOException("Do dai goi DATA khong hop le.");
+        }
+        if (sequence < 0 || sequence >= state.totalChunks) {
+            return -1;
+        }
+        if (sequence < state.nextExpected) {
+            state.duplicateDataPackets++;
+            return sequence; // Re-ACK so sender can advance its base.
+        }
+        long windowEnd = (long) state.nextExpected + state.windowSize;
+        if (sequence >= windowEnd) {
+            state.outOfOrderDataPackets++;
+            return -1; // Beyond receive window; drop without buffering.
+        }
+        int expectedLength = (int) Math.min(CHUNK_BYTES,
+                state.fileSize - (long) sequence * CHUNK_BYTES);
+        if (length != expectedLength) {
+            throw new IOException("Do dai DATA khong khop voi kich thuoc file.");
+        }
+        byte[] data = new byte[length];
+        in.readFully(data);
+        if (sequence == state.nextExpected) {
+            state.output.write(data);
+            state.digest.update(data);
+            state.receivedBytes += length;
+            state.nextExpected++;
+            // Flush any consecutive buffered chunks now unblocked.
+            byte[] buffered;
+            while ((buffered = state.srBuffer.remove(state.nextExpected)) != null) {
+                state.output.write(buffered);
+                state.digest.update(buffered);
+                state.receivedBytes += buffered.length;
+                state.nextExpected++;
+            }
+        } else if (state.srBuffer.containsKey(sequence)) {
+            state.duplicateDataPackets++;
+        } else {
+            state.srBuffer.put(sequence, data);
+            state.outOfOrderDataPackets++;
+            if (state.srBuffer.size() > state.bufferedPeak) {
+                state.bufferedPeak = state.srBuffer.size();
+            }
+        }
+        return sequence;
     }
 
     private static ReceiveCompletion finishState(ReceiveState state) throws IOException {
@@ -451,7 +637,8 @@ public final class UdpTransferService implements AutoCloseable {
 
     private static void sendData(DatagramSocket socket, InetSocketAddress remote,
                                  long sessionId, Path file, long fileSize, int totalChunks,
-                                 int windowSize, TcpClientService.ProgressListener listener) throws IOException {
+                                 int windowSize, DataCounters counters,
+                                 TcpClientService.ProgressListener listener) throws IOException {
         int base = 0;
         int next = 0;
         int retryCount = 0;
@@ -466,6 +653,7 @@ public final class UdpTransferService implements AutoCloseable {
                     byte[] datagram = encodeData(sessionId, next, data);
                     outstanding.put(next, datagram);
                     sendPacket(socket, remote, datagram);
+                    counters.packetsSent++;
                     next++;
                 }
 
@@ -477,6 +665,7 @@ public final class UdpTransferService implements AutoCloseable {
                     }
                     int ack = decodeAck(decoded.body);
                     if (ack <= base || ack > next) {
+                        counters.duplicateAcks++;
                         continue;
                     }
                     base = ack;
@@ -486,16 +675,110 @@ public final class UdpTransferService implements AutoCloseable {
                     notifyProgress(listener, ackedBytes, fileSize);
                 } catch (SocketTimeoutException ex) {
                     retryCount++;
+                    counters.timeouts++;
                     if (retryCount > MAX_DATA_RETRIES) {
                         throw new IOException("Qua nhieu lan cho ACK UDP. Kiem tra mang hoac Server.", ex);
                     }
                     for (byte[] datagram : outstanding.values()) {
                         sendPacket(socket, remote, datagram);
+                        counters.packetsSent++;
+                        counters.retransmissions++;
                     }
                 }
             }
         }
         notifyProgress(listener, fileSize, fileSize);
+    }
+
+    /**
+     * Selective Repeat sender: maintains per-packet timers inside the sliding
+     * window [base, base + windowSize - 1] and retransmits only expired packets
+     * instead of the entire unacknowledged window.
+     */
+    private static void sendDataSelectiveRepeat(DatagramSocket socket, InetSocketAddress remote,
+                                                long sessionId, Path file, long fileSize,
+                                                int totalChunks, int windowSize, int timeoutMs,
+                                                DataCounters counters,
+                                                TcpClientService.ProgressListener listener) throws IOException {
+        int base = 0;
+        int next = 0;
+        long ackedBytes = 0;
+        long timeoutNanos = timeoutMs * 1_000_000L;
+        TreeMap<Integer, PendingPacket> outstanding = new TreeMap<>();
+        try (InputStream input = Files.newInputStream(file)) {
+            while (base < totalChunks) {
+                while (next < totalChunks && next - base < windowSize) {
+                    int length = (int) Math.min(CHUNK_BYTES,
+                            fileSize - (long) next * CHUNK_BYTES);
+                    byte[] data = new byte[length];
+                    readFully(input, data);
+                    byte[] datagram = encodeData(sessionId, next, data);
+                    outstanding.put(next, new PendingPacket(datagram, length, System.nanoTime()));
+                    sendPacket(socket, remote, datagram);
+                    counters.packetsSent++;
+                    next++;
+                }
+
+                long waitMs = remainingTimeoutMs(outstanding, timeoutNanos, timeoutMs);
+                socket.setSoTimeout((int) waitMs);
+                try {
+                    DatagramPacket packet = receiveFrom(socket, remote);
+                    Packet decoded = decodePacket(packet.getData(), packet.getOffset(), packet.getLength());
+                    if (decoded.sessionId == sessionId && decoded.type == TYPE_SACK) {
+                        int ackSeq = decodeAck(decoded.body);
+                        PendingPacket removed = outstanding.remove(ackSeq);
+                        if (removed != null) {
+                            ackedBytes += removed.payloadLength;
+                            while (base < next && !outstanding.containsKey(base)) {
+                                base++;
+                            }
+                            notifyProgress(listener, Math.min(fileSize, ackedBytes), fileSize);
+                        } else {
+                            counters.duplicateAcks++;
+                        }
+                    }
+                } catch (SocketTimeoutException ignored) {
+                    // Check all expired packets below.
+                }
+
+                long now = System.nanoTime();
+                boolean hadTimeout = false;
+                for (PendingPacket pending : outstanding.values()) {
+                    if (now - pending.sentAtNanos >= timeoutNanos) {
+                        pending.retries++;
+                        if (pending.retries > MAX_DATA_RETRIES) {
+                            throw new IOException("Qua nhieu lan gui lai goi Selective Repeat. Kiem tra mang hoac Server.");
+                        }
+                        sendPacket(socket, remote, pending.datagram);
+                        pending.sentAtNanos = now;
+                        counters.packetsSent++;
+                        counters.retransmissions++;
+                        hadTimeout = true;
+                    }
+                }
+                if (hadTimeout) {
+                    counters.timeouts++;
+                }
+            }
+        }
+        notifyProgress(listener, fileSize, fileSize);
+    }
+
+    private static long remainingTimeoutMs(TreeMap<Integer, PendingPacket> outstanding,
+                                           long timeoutNanos, int maxTimeoutMs) {
+        long now = System.nanoTime();
+        long earliestRemaining = timeoutNanos;
+        for (PendingPacket pending : outstanding.values()) {
+            long remaining = timeoutNanos - (now - pending.sentAtNanos);
+            if (remaining < earliestRemaining) {
+                earliestRemaining = remaining;
+            }
+        }
+        long millis = (earliestRemaining + 999_999L) / 1_000_000L;
+        if (millis < 1L) {
+            return 1L;
+        }
+        return Math.min(millis, maxTimeoutMs);
     }
 
     private static MetaReply sendMetaAndWait(DatagramSocket socket, InetSocketAddress remote,
@@ -564,9 +847,9 @@ public final class UdpTransferService implements AutoCloseable {
         return digest.digest();
     }
 
-    private static byte[] encodeMeta(long sessionId, byte[] filename, long fileSize,
+    private static byte[] encodeMeta(int metaType, long sessionId, byte[] filename, long fileSize,
                                      byte[] digest, int totalChunks, int windowSize) throws IOException {
-        return encodePacket(TYPE_META, sessionId, out -> {
+        return encodePacket(metaType, sessionId, out -> {
             out.writeShort(filename.length);
             out.write(filename);
             out.writeLong(fileSize);
@@ -587,6 +870,10 @@ public final class UdpTransferService implements AutoCloseable {
 
     private static byte[] encodeAck(long sessionId, int nextExpected) throws IOException {
         return encodePacket(TYPE_ACK, sessionId, out -> out.writeInt(nextExpected));
+    }
+
+    private static byte[] encodeSack(long sessionId, int sequence) throws IOException {
+        return encodePacket(TYPE_SACK, sessionId, out -> out.writeInt(sequence));
     }
 
     private static byte[] encodeMetaReply(long sessionId, boolean success, String message) throws IOException {
@@ -636,7 +923,7 @@ public final class UdpTransferService implements AutoCloseable {
         int version = in.readUnsignedByte();
         int type = in.readUnsignedByte();
         long sessionId = in.readLong();
-        if (version != VERSION || type < TYPE_META || type > TYPE_RESULT) {
+        if (version != VERSION || type < TYPE_META || type > TYPE_SACK) {
             throw new IOException("Phien ban hoac loai goi UDP khong duoc ho tro.");
         }
         byte[] body = new byte[in.available()];
@@ -846,6 +1133,26 @@ public final class UdpTransferService implements AutoCloseable {
         }
     }
 
+    private static final class DataCounters {
+        private long packetsSent;
+        private long retransmissions;
+        private long timeouts;
+        private long duplicateAcks;
+    }
+
+    private static final class PendingPacket {
+        private final byte[] datagram;
+        private final int payloadLength;
+        private long sentAtNanos;
+        private int retries;
+
+        private PendingPacket(byte[] datagram, int payloadLength, long sentAtNanos) {
+            this.datagram = datagram;
+            this.payloadLength = payloadLength;
+            this.sentAtNanos = sentAtNanos;
+        }
+    }
+
     private static final class ReceiveState {
         private final InetSocketAddress peer;
         private final long sessionId;
@@ -854,16 +1161,24 @@ public final class UdpTransferService implements AutoCloseable {
         private final byte[] expectedDigest;
         private final int totalChunks;
         private final int windowSize;
+        private final UdpMode mode;
         private final Path tempFile;
         private final Path outputDirectory;
         private final java.io.OutputStream output;
         private final MessageDigest digest;
+        private final TreeMap<Integer, byte[]> srBuffer = new TreeMap<>();
         private int nextExpected;
         private long receivedBytes;
+        private long receivedDataPackets;
+        private long droppedDataPackets;
+        private long duplicateDataPackets;
+        private long outOfOrderDataPackets;
+        private int bufferedPeak;
         private long lastActivityNanos = System.nanoTime();
 
         private ReceiveState(InetSocketAddress peer, long sessionId, MetaRequest request,
-                             Path tempFile, java.io.OutputStream output, MessageDigest digest) {
+                             UdpMode mode, Path tempFile, java.io.OutputStream output,
+                             MessageDigest digest) {
             this.peer = peer;
             this.sessionId = sessionId;
             this.filename = request.filename;
@@ -871,6 +1186,7 @@ public final class UdpTransferService implements AutoCloseable {
             this.expectedDigest = request.digest.clone();
             this.totalChunks = request.totalChunks;
             this.windowSize = request.windowSize;
+            this.mode = mode;
             this.tempFile = tempFile;
             this.outputDirectory = tempFile.getParent();
             this.output = output;

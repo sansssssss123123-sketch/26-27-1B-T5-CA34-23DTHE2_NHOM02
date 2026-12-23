@@ -33,18 +33,47 @@ public final class TransferSmokeTest {
             for (int trial = 1; trial <= repetitions; trial++) {
                 System.out.printf("[trial %d/%d] 50 MiB, no packet loss%n", trial, repetitions);
                 runTcp(largeFile, root.resolve("tcp-" + trial), "tcp-large");
-                runUdp(largeFile, root.resolve("udp-sw-" + trial), 1, 0, "udp-stop-wait-large");
-                runUdp(largeFile, root.resolve("udp-gbn-" + trial), 32, 0, "udp-gbn-large");
+                runUdp(largeFile, root.resolve("udp-sw-" + trial), UdpTransferService.UdpMode.STOP_AND_WAIT,
+                        1, 0, 0L, "udp-stop-wait-large");
+                runUdp(largeFile, root.resolve("udp-gbn-" + trial), UdpTransferService.UdpMode.GO_BACK_N,
+                        32, 0, 0L, "udp-gbn-large");
+                runUdp(largeFile, root.resolve("udp-sr-" + trial), UdpTransferService.UdpMode.SELECTIVE_REPEAT,
+                        32, 0, 0L, "udp-sr-large");
             }
 
-            System.out.println("[extra] empty TCP file");
+            System.out.println("[extra] empty and single-chunk edge cases");
             runTcp(emptyFile, root.resolve("tcp-empty"), "tcp-empty");
+            runUdp(emptyFile, root.resolve("udp-gbn-empty"), UdpTransferService.UdpMode.GO_BACK_N,
+                    8, 0, 0L, "udp-gbn-empty");
+            runUdp(emptyFile, root.resolve("udp-sr-empty"), UdpTransferService.UdpMode.SELECTIVE_REPEAT,
+                    8, 0, 0L, "udp-sr-empty");
+
+            Path smallFile = root.resolve("single-chunk.bin");
+            createDeterministicFile(smallFile, 512L);
+            runUdp(smallFile, root.resolve("udp-sr-small"), UdpTransferService.UdpMode.SELECTIVE_REPEAT,
+                    16, 15, 42L, "udp-sr-small-loss15");
+
+            System.out.println("[extra] invalid G021 magic packet rejection");
+            verifyInvalidMagicRejected(root.resolve("udp-invalid-magic"));
 
             Path lossSample = root.resolve("payload-loss-test.bin");
             createDeterministicFile(lossSample, 128L * 1024);
-            System.out.println("[extra] UDP with receiver-side 15% DATA loss");
-            runUdp(lossSample, root.resolve("udp-sw-loss"), 1, 15, "udp-stop-wait-loss15");
-            runUdp(lossSample, root.resolve("udp-gbn-loss"), 16, 15, "udp-gbn-loss15");
+            System.out.println("[extra] UDP with receiver-side 15% DATA loss (Stop-and-Wait, Go-Back-N, Selective Repeat)");
+            runUdp(lossSample, root.resolve("udp-sw-loss"), UdpTransferService.UdpMode.STOP_AND_WAIT,
+                    1, 15, 2026L, "udp-sw-w1-loss15");
+            for (int window : new int[]{4, 8, 16, 32}) {
+                long seed = 2026L + window;
+                UdpTransferService.UdpTransferStats gbn = runUdp(lossSample,
+                        root.resolve("udp-gbn-loss-w" + window),
+                        UdpTransferService.UdpMode.GO_BACK_N, window, 15, seed,
+                        "udp-gbn-w" + window + "-loss15");
+                UdpTransferService.UdpTransferStats sr = runUdp(lossSample,
+                        root.resolve("udp-sr-loss-w" + window),
+                        UdpTransferService.UdpMode.SELECTIVE_REPEAT, window, 15, seed,
+                        "udp-sr-w" + window + "-loss15");
+                check(gbn.getRetransmissions() > 0, "Expected GBN retransmissions at 15% loss for window=" + window);
+                check(sr.getRetransmissions() > 0, "Expected SR retransmissions at 15% loss for window=" + window);
+            }
             System.out.println("PASS: all transfers succeeded and received bytes match source SHA-256.");
         } finally {
             deleteTree(root);
@@ -80,16 +109,49 @@ public final class TransferSmokeTest {
         }
     }
 
-    private static void runUdp(Path source, Path destination, int window,
-                               int lossPercent, String label) throws Exception {
+    private static UdpTransferService.UdpTransferStats runUdp(
+            Path source, Path destination, UdpTransferService.UdpMode mode,
+            int window, int lossPercent, long seed, String label) throws Exception {
         Files.createDirectories(destination);
-        try (UdpTransferService server = new UdpTransferService()) {
+        try (UdpTransferService server = seed == 0L
+                ? new UdpTransferService() : new UdpTransferService(seed)) {
             server.start(0, destination, lossPercent, ignored -> { });
             int port = server.getLocalPort();
-            TcpClientService.TransferResult result = withinTimeout(label,
-                    () -> UdpTransferService.sendFile("127.0.0.1", port,
-                            source, window, listener(label)));
-            verifyResult(source, result, destination, label);
+            UdpTransferService.UdpTransferStats stats = withinTimeout(label,
+                    () -> UdpTransferService.sendFileWithStats("127.0.0.1", port,
+                            source, mode, window, listener(label)));
+            verifyResult(source, stats.getResult(), destination, label, stats);
+            return stats;
+        }
+    }
+
+    private static void verifyInvalidMagicRejected(Path destination) throws Exception {
+        Files.createDirectories(destination);
+        java.util.List<String> logs = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        try (UdpTransferService server = new UdpTransferService()) {
+            server.start(0, destination, 0, logs::add);
+            int port = server.getLocalPort();
+            byte[] bad = "XXXX\u0001\u0001\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0001".getBytes(
+                    java.nio.charset.StandardCharsets.ISO_8859_1);
+            try (java.net.DatagramSocket sock = new java.net.DatagramSocket()) {
+                sock.send(new java.net.DatagramPacket(bad, bad.length,
+                        java.net.InetAddress.getByName("127.0.0.1"), port));
+            }
+            long deadline = System.currentTimeMillis() + 2000;
+            boolean rejected = false;
+            while (System.currentTimeMillis() < deadline && !rejected) {
+                synchronized (logs) {
+                    for (String line : logs) {
+                        if (line.contains("Sai ma dinh danh UDP")) {
+                            rejected = true;
+                            break;
+                        }
+                    }
+                }
+                if (!rejected) Thread.sleep(25);
+            }
+            check(rejected, "Receiver did not log rejection for invalid magic header");
+            System.out.println("  PASS invalid-magic           rejected and logged");
         }
     }
 
@@ -122,6 +184,12 @@ public final class TransferSmokeTest {
 
     private static void verifyResult(Path source, TcpClientService.TransferResult result,
                                      Path destination, String label) throws Exception {
+        verifyResult(source, result, destination, label, null);
+    }
+
+    private static void verifyResult(Path source, TcpClientService.TransferResult result,
+                                     Path destination, String label,
+                                     UdpTransferService.UdpTransferStats udpStats) throws Exception {
         check(result != null, label + " returned no result");
         check(result.isSuccess(), label + " failed: " + result.getMessage());
         check(result.isHashesMatch(), label + " SHA-256 mismatch according to sender");
@@ -139,9 +207,16 @@ public final class TransferSmokeTest {
         }
         check(Files.size(source) == Files.size(received), label + " received file size differs");
         check(expectedHash.equals(sha256(received)), label + " received file bytes differ");
-        System.out.printf("  PASS %-22s %.2f MiB, %.2f s, %.2f MiB/s%n", label,
-                result.getFileSize() / (1024.0 * 1024.0),
-                result.getElapsedSeconds(), result.getThroughputMBps());
+        if (udpStats != null) {
+            System.out.printf("  PASS %-22s %.2f MiB, %.2f s, %.2f MiB/s (sent=%d, retx=%d, to=%d)%n", label,
+                    result.getFileSize() / (1024.0 * 1024.0),
+                    result.getElapsedSeconds(), result.getThroughputMBps(),
+                    udpStats.getPacketsSent(), udpStats.getRetransmissions(), udpStats.getTimeouts());
+        } else {
+            System.out.printf("  PASS %-22s %.2f MiB, %.2f s, %.2f MiB/s%n", label,
+                    result.getFileSize() / (1024.0 * 1024.0),
+                    result.getElapsedSeconds(), result.getThroughputMBps());
+        }
     }
 
     private static <T> T withinTimeout(String label, IoSupplier<T> action) throws Exception {
